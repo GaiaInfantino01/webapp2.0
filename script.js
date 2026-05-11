@@ -23,7 +23,7 @@ async function startScanner() {
 
     const config = {
       fps: 10,
-      qrbox: { width: 260, height: 160 },
+      qrbox: { width: 280, height: 170 },
       formatsToSupport: [
         Html5QrcodeSupportedFormats.EAN_13,
         Html5QrcodeSupportedFormats.EAN_8,
@@ -36,9 +36,9 @@ async function startScanner() {
       { facingMode: "environment" },
       config,
       async (decodedText) => {
-        const isbn = cleanISBN(decodedText);
+        const isbn = normalizeISBN(decodedText);
 
-        if (isbn.length === 10 || isbn.length === 13) {
+        if (isbn) {
           statusText.textContent = `ISBN rilevato: ${isbn}`;
           await stopScanner();
           await fetchBookData(isbn);
@@ -66,7 +66,8 @@ async function stopScanner() {
 }
 
 function searchManualISBN() {
-  const isbn = cleanISBN(document.getElementById("manualIsbn").value);
+  const raw = document.getElementById("manualIsbn").value;
+  const isbn = normalizeISBN(raw);
 
   if (!isbn) {
     statusText.textContent = "Inserisci un ISBN valido.";
@@ -78,47 +79,124 @@ function searchManualISBN() {
 }
 
 function cleanISBN(value) {
-  let code = String(value || "")
+  return String(value || "")
     .replace(/[^0-9Xx]/g, "")
     .toUpperCase();
+}
+
+function normalizeISBN(value) {
+  let code = cleanISBN(value);
 
   if (code.length > 13) {
     const match = code.match(/(978|979)\d{10}/);
     if (match) code = match[0];
   }
 
-  return code;
+  if (code.length === 13 && isValidISBN13(code)) return code;
+  if (code.length === 10 && isValidISBN10(code)) return code;
+
+  return "";
+}
+
+function isValidISBN13(isbn) {
+  if (!/^\d{13}$/.test(isbn)) return false;
+
+  let sum = 0;
+
+  for (let i = 0; i < 12; i++) {
+    sum += Number(isbn[i]) * (i % 2 === 0 ? 1 : 3);
+  }
+
+  const check = (10 - (sum % 10)) % 10;
+  return check === Number(isbn[12]);
+}
+
+function isValidISBN10(isbn) {
+  if (!/^\d{9}[\dX]$/.test(isbn)) return false;
+
+  let sum = 0;
+
+  for (let i = 0; i < 10; i++) {
+    const value = isbn[i] === "X" ? 10 : Number(isbn[i]);
+    sum += value * (10 - i);
+  }
+
+  return sum % 11 === 0;
+}
+
+function isbn13To10(isbn13) {
+  if (!isbn13.startsWith("978")) return "";
+
+  const core = isbn13.substring(3, 12);
+  let sum = 0;
+
+  for (let i = 0; i < 9; i++) {
+    sum += Number(core[i]) * (10 - i);
+  }
+
+  const check = 11 - (sum % 11);
+  const finalCheck = check === 10 ? "X" : check === 11 ? "0" : String(check);
+
+  return core + finalCheck;
+}
+
+function isbn10To13(isbn10) {
+  const core = "978" + isbn10.substring(0, 9);
+  let sum = 0;
+
+  for (let i = 0; i < 12; i++) {
+    sum += Number(core[i]) * (i % 2 === 0 ? 1 : 3);
+  }
+
+  const check = (10 - (sum % 10)) % 10;
+  return core + check;
+}
+
+function getISBNVariants(isbn) {
+  const variants = new Set();
+  variants.add(isbn);
+
+  if (isbn.length === 13) {
+    const isbn10 = isbn13To10(isbn);
+    if (isbn10) variants.add(isbn10);
+  }
+
+  if (isbn.length === 10) {
+    const isbn13 = isbn10To13(isbn);
+    if (isbn13) variants.add(isbn13);
+  }
+
+  return Array.from(variants);
 }
 
 async function fetchBookData(isbn) {
-  isbn = cleanISBN(isbn);
+  isbn = normalizeISBN(isbn);
 
   if (!isbn) {
     statusText.textContent = "ISBN non valido.";
     return;
   }
 
-  if (books.some(book => book.ISBN === isbn)) {
+  if (books.some(book => getISBNVariants(book.ISBN).includes(isbn))) {
     statusText.textContent = "Questo libro è già presente nella lista.";
     return;
   }
 
   statusText.textContent = `Cerco i dati del libro con ISBN ${isbn}...`;
 
+  const variants = getISBNVariants(isbn);
+
   let book = null;
 
-  book = await searchGoogleBooks(isbn);
+  for (const code of variants) {
+    book =
+      await searchGoogleBooksPrecise(code) ||
+      await searchGoogleBooksGeneric(code) ||
+      await searchOpenLibraryBooksApi(code) ||
+      await searchOpenLibraryIsbnApi(code) ||
+      await searchOpenLibrarySearchApi(code);
 
-  if (!book) {
-    book = await searchGoogleBooksAlternative(isbn);
-  }
-
-  if (!book) {
-    book = await searchOpenLibraryAdvanced(isbn);
-  }
-
-  if (!book) {
-    book = await searchOpenLibrary(isbn);
+    if (book) break;
   }
 
   if (!book) {
@@ -137,6 +215,7 @@ async function fetchBookData(isbn) {
 
     statusText.textContent = "Libro non trovato online. Puoi completarlo manualmente.";
   } else {
+    book.ISBN = isbn;
     statusText.textContent = `Libro trovato: ${book.Titolo || "senza titolo"}`;
   }
 
@@ -145,41 +224,52 @@ async function fetchBookData(isbn) {
   renderTable();
 }
 
-async function searchGoogleBooks(isbn) {
+async function searchGoogleBooksPrecise(isbn) {
   try {
-    const url = `https://www.googleapis.com/books/v1/volumes?q=isbn:${encodeURIComponent(isbn)}&maxResults=5`;
-    const response = await fetch(url);
-    const data = await response.json();
+    const queries = [
+      `isbn:${isbn}`,
+      `ISBN:${isbn}`,
+      `inauthor:${isbn}`,
+      `${isbn}`
+    ];
 
-    if (!data.items || data.items.length === 0) return null;
+    for (const q of queries) {
+      const url = `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(q)}&maxResults=10`;
+      const response = await fetch(url);
+      const data = await response.json();
 
-    const item = data.items.find(volume => {
-      const ids = volume.volumeInfo.industryIdentifiers || [];
-      return ids.some(id => cleanISBN(id.identifier) === isbn);
-    }) || data.items[0];
+      if (!data.items || data.items.length === 0) continue;
 
-    const info = item.volumeInfo;
+      const exact = data.items.find(item => {
+        const ids = item.volumeInfo.industryIdentifiers || [];
+        return ids.some(id => cleanISBN(id.identifier) === isbn);
+      });
 
-    return normalizeBookFromGoogle(info, isbn);
+      if (exact) {
+        return normalizeBookFromGoogle(exact.volumeInfo, isbn);
+      }
+
+      return normalizeBookFromGoogle(data.items[0].volumeInfo, isbn);
+    }
+
+    return null;
   } catch (error) {
-    console.error("Errore Google Books:", error);
+    console.error("Errore Google Books preciso:", error);
     return null;
   }
 }
 
-async function searchGoogleBooksAlternative(isbn) {
+async function searchGoogleBooksGeneric(isbn) {
   try {
-    const url = `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(isbn)}&maxResults=5`;
+    const url = `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(isbn)}&maxResults=10`;
     const response = await fetch(url);
     const data = await response.json();
 
     if (!data.items || data.items.length === 0) return null;
 
-    const info = data.items[0].volumeInfo;
-
-    return normalizeBookFromGoogle(info, isbn);
+    return normalizeBookFromGoogle(data.items[0].volumeInfo, isbn);
   } catch (error) {
-    console.error("Errore Google Books alternativo:", error);
+    console.error("Errore Google Books generico:", error);
     return null;
   }
 }
@@ -199,7 +289,7 @@ function normalizeBookFromGoogle(info, isbn) {
   };
 }
 
-async function searchOpenLibraryAdvanced(isbn) {
+async function searchOpenLibraryBooksApi(isbn) {
   try {
     const url = `https://openlibrary.org/api/books?bibkeys=ISBN:${encodeURIComponent(isbn)}&jscmd=data&format=json`;
     const response = await fetch(url);
@@ -223,12 +313,12 @@ async function searchOpenLibraryAdvanced(isbn) {
       Data: info.publish_date || ""
     };
   } catch (error) {
-    console.error("Errore Open Library Advanced:", error);
+    console.error("Errore Open Library Books API:", error);
     return null;
   }
 }
 
-async function searchOpenLibrary(isbn) {
+async function searchOpenLibraryIsbnApi(isbn) {
   try {
     const url = `https://openlibrary.org/isbn/${encodeURIComponent(isbn)}.json`;
     const response = await fetch(url);
@@ -256,7 +346,35 @@ async function searchOpenLibrary(isbn) {
       Data: data.publish_date || ""
     };
   } catch (error) {
-    console.error("Errore Open Library:", error);
+    console.error("Errore Open Library ISBN API:", error);
+    return null;
+  }
+}
+
+async function searchOpenLibrarySearchApi(isbn) {
+  try {
+    const url = `https://openlibrary.org/search.json?isbn=${encodeURIComponent(isbn)}`;
+    const response = await fetch(url);
+    const data = await response.json();
+
+    if (!data.docs || data.docs.length === 0) return null;
+
+    const info = data.docs[0];
+
+    return {
+      ISBN: isbn,
+      Titolo: info.title || "",
+      Autore: info.author_name ? info.author_name.join(", ") : "",
+      Genere: info.subject ? info.subject.slice(0, 8).join(", ") : "",
+      Abstract: "",
+      Pagine: info.number_of_pages_median || "",
+      Lingua: info.language ? info.language.join(", ") : "",
+      Editore: info.publisher ? info.publisher[0] : "",
+      Luogo: info.publish_place ? info.publish_place.join(", ") : "",
+      Data: info.first_publish_year || ""
+    };
+  } catch (error) {
+    console.error("Errore Open Library Search API:", error);
     return null;
   }
 }
