@@ -1,6 +1,19 @@
 let html5QrCode;
 let books = JSON.parse(localStorage.getItem("books")) || [];
 
+const EMPTY_BOOK = {
+  ISBN: "",
+  Titolo: "",
+  Autore: "",
+  Genere: "",
+  Abstract: "",
+  Pagine: "",
+  Lingua: "",
+  Editore: "",
+  Luogo: "",
+  Data: ""
+};
+
 const startBtn = document.getElementById("startBtn");
 const stopBtn = document.getElementById("stopBtn");
 const manualBtn = document.getElementById("manualBtn");
@@ -185,38 +198,30 @@ async function fetchBookData(isbn) {
   statusText.textContent = `Cerco i dati del libro con ISBN ${isbn}...`;
 
   const variants = getISBNVariants(isbn);
-
-  let book = null;
+  let book = createEmptyBook(isbn);
 
   for (const code of variants) {
-    book =
-      await searchGoogleBooksPrecise(code) ||
-      await searchGoogleBooksGeneric(code) ||
-      await searchOpenLibraryBooksApi(code) ||
-      await searchOpenLibraryIsbnApi(code) ||
-      await searchOpenLibrarySearchApi(code);
+    const sources = await Promise.all([
+      searchGoogleBooksPrecise(code, variants),
+      searchOpenLibraryIsbnApi(code),
+      searchOpenLibraryBooksApi(code),
+      searchOpenLibrarySearchApi(code)
+    ]);
 
-    if (book) break;
+    sources.forEach(sourceBook => {
+      book = mergeBookData(book, sourceBook);
+    });
+
+    if (isBookCompleteEnough(book)) break;
   }
 
-  if (!book) {
-    book = {
-      ISBN: isbn,
-      Titolo: "",
-      Autore: "",
-      Genere: "",
-      Abstract: "",
-      Pagine: "",
-      Lingua: "",
-      Editore: "",
-      Luogo: "",
-      Data: ""
-    };
-
+  if (!hasUsefulBookData(book)) {
     statusText.textContent = "Libro non trovato online. Puoi completarlo manualmente.";
   } else {
     book.ISBN = isbn;
-    statusText.textContent = `Libro trovato: ${book.Titolo || "senza titolo"}`;
+    statusText.textContent = book.Abstract
+      ? `Libro trovato: ${book.Titolo || "senza titolo"}`
+      : `Libro trovato: ${book.Titolo || "senza titolo"}. Abstract non disponibile nelle fonti consultate.`;
   }
 
   books.push(book);
@@ -224,52 +229,101 @@ async function fetchBookData(isbn) {
   renderTable();
 }
 
-async function searchGoogleBooksPrecise(isbn) {
+function createEmptyBook(isbn = "") {
+  return { ...EMPTY_BOOK, ISBN: isbn };
+}
+
+function mergeBookData(base, extra) {
+  if (!extra) return base;
+
+  const merged = { ...base };
+
+  Object.keys(EMPTY_BOOK).forEach(field => {
+    const currentValue = normalizeFieldValue(merged[field]);
+    const nextValue = normalizeFieldValue(extra[field]);
+
+    if (!currentValue && nextValue) {
+      merged[field] = nextValue;
+    }
+  });
+
+  return merged;
+}
+
+function normalizeFieldValue(value) {
+  return String(value ?? "").trim();
+}
+
+function hasUsefulBookData(book) {
+  return Boolean(book && (book.Titolo || book.Autore || book.Editore || book.Abstract));
+}
+
+function isBookCompleteEnough(book) {
+  return Boolean(book.Titolo && book.Autore && book.Abstract && book.Editore);
+}
+
+async function fetchJson(url) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+
+  try {
+    const response = await fetch(url, { signal: controller.signal });
+    if (!response.ok) return null;
+    return await response.json();
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function readOpenLibraryText(value) {
+  if (!value) return "";
+  return typeof value === "string" ? value : value.value || "";
+}
+
+function cleanText(value) {
+  const container = document.createElement("div");
+  container.innerHTML = String(value || "");
+
+  return (container.textContent || container.innerText || "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function joinUnique(values, limit = 12) {
+  const cleaned = values
+    .flat()
+    .map(value => normalizeFieldValue(value))
+    .filter(Boolean);
+
+  return Array.from(new Set(cleaned)).slice(0, limit).join(", ");
+}
+
+async function searchGoogleBooksPrecise(isbn, acceptedIsbns = [isbn]) {
   try {
     const queries = [
       `isbn:${isbn}`,
-      `ISBN:${isbn}`,
-      `inauthor:${isbn}`,
-      `${isbn}`
+      `ISBN:${isbn}`
     ];
 
     for (const q of queries) {
       const url = `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(q)}&maxResults=10`;
-      const response = await fetch(url);
-      const data = await response.json();
+      const data = await fetchJson(url);
 
-      if (!data.items || data.items.length === 0) continue;
+      if (!data?.items || data.items.length === 0) continue;
 
       const exact = data.items.find(item => {
         const ids = item.volumeInfo.industryIdentifiers || [];
-        return ids.some(id => cleanISBN(id.identifier) === isbn);
+        return ids.some(id => acceptedIsbns.includes(cleanISBN(id.identifier)));
       });
 
       if (exact) {
         return normalizeBookFromGoogle(exact.volumeInfo, isbn);
       }
-
-      return normalizeBookFromGoogle(data.items[0].volumeInfo, isbn);
     }
 
     return null;
   } catch (error) {
     console.error("Errore Google Books preciso:", error);
-    return null;
-  }
-}
-
-async function searchGoogleBooksGeneric(isbn) {
-  try {
-    const url = `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(isbn)}&maxResults=10`;
-    const response = await fetch(url);
-    const data = await response.json();
-
-    if (!data.items || data.items.length === 0) return null;
-
-    return normalizeBookFromGoogle(data.items[0].volumeInfo, isbn);
-  } catch (error) {
-    console.error("Errore Google Books generico:", error);
     return null;
   }
 }
@@ -280,7 +334,7 @@ function normalizeBookFromGoogle(info, isbn) {
     Titolo: info.title || "",
     Autore: info.authors ? info.authors.join(", ") : "",
     Genere: info.categories ? info.categories.join(", ") : "",
-    Abstract: info.description || "",
+    Abstract: cleanText(info.description),
     Pagine: info.pageCount || "",
     Lingua: info.language || "",
     Editore: info.publisher || "",
@@ -292,11 +346,10 @@ function normalizeBookFromGoogle(info, isbn) {
 async function searchOpenLibraryBooksApi(isbn) {
   try {
     const url = `https://openlibrary.org/api/books?bibkeys=ISBN:${encodeURIComponent(isbn)}&jscmd=data&format=json`;
-    const response = await fetch(url);
-    const data = await response.json();
+    const data = await fetchJson(url);
 
     const key = `ISBN:${isbn}`;
-    if (!data[key]) return null;
+    if (!data?.[key]) return null;
 
     const info = data[key];
 
@@ -305,7 +358,7 @@ async function searchOpenLibraryBooksApi(isbn) {
       Titolo: info.title || "",
       Autore: info.authors ? info.authors.map(a => a.name).join(", ") : "",
       Genere: info.subjects ? info.subjects.map(s => s.name).join(", ") : "",
-      Abstract: info.notes || "",
+      Abstract: cleanText(readOpenLibraryText(info.notes) || readOpenLibraryText(info.excerpts?.[0]?.text)),
       Pagine: info.number_of_pages || "",
       Lingua: "",
       Editore: info.publishers ? info.publishers.map(p => p.name).join(", ") : "",
@@ -321,22 +374,21 @@ async function searchOpenLibraryBooksApi(isbn) {
 async function searchOpenLibraryIsbnApi(isbn) {
   try {
     const url = `https://openlibrary.org/isbn/${encodeURIComponent(isbn)}.json`;
-    const response = await fetch(url);
+    const data = await fetchJson(url);
+    if (!data) return null;
 
-    if (!response.ok) return null;
+    const workData = data.works?.[0]?.key
+      ? await fetchOpenLibraryWork(data.works[0].key)
+      : null;
 
-    const data = await response.json();
+    const authorNames = await fetchOpenLibraryAuthorNames(data.authors);
 
     return {
       ISBN: isbn,
       Titolo: data.title || "",
-      Autore: "",
-      Genere: data.subjects ? data.subjects.join(", ") : "",
-      Abstract: data.description
-        ? typeof data.description === "string"
-          ? data.description
-          : data.description.value
-        : "",
+      Autore: authorNames,
+      Genere: joinUnique([data.subjects || [], workData?.subjects || []]),
+      Abstract: cleanText(readOpenLibraryText(data.description) || readOpenLibraryText(workData?.description)),
       Pagine: data.number_of_pages || "",
       Lingua: data.languages
         ? data.languages.map(l => l.key.replace("/languages/", "")).join(", ")
@@ -354,19 +406,19 @@ async function searchOpenLibraryIsbnApi(isbn) {
 async function searchOpenLibrarySearchApi(isbn) {
   try {
     const url = `https://openlibrary.org/search.json?isbn=${encodeURIComponent(isbn)}`;
-    const response = await fetch(url);
-    const data = await response.json();
+    const data = await fetchJson(url);
 
-    if (!data.docs || data.docs.length === 0) return null;
+    if (!data?.docs || data.docs.length === 0) return null;
 
     const info = data.docs[0];
+    const workData = info.key ? await fetchOpenLibraryWork(info.key) : null;
 
     return {
       ISBN: isbn,
       Titolo: info.title || "",
       Autore: info.author_name ? info.author_name.join(", ") : "",
-      Genere: info.subject ? info.subject.slice(0, 8).join(", ") : "",
-      Abstract: "",
+      Genere: joinUnique([info.subject || [], workData?.subjects || []], 10),
+      Abstract: cleanText(readOpenLibraryText(workData?.description)),
       Pagine: info.number_of_pages_median || "",
       Lingua: info.language ? info.language.join(", ") : "",
       Editore: info.publisher ? info.publisher[0] : "",
@@ -376,6 +428,39 @@ async function searchOpenLibrarySearchApi(isbn) {
   } catch (error) {
     console.error("Errore Open Library Search API:", error);
     return null;
+  }
+}
+
+async function fetchOpenLibraryWork(key) {
+  try {
+    if (!key) return null;
+    const cleanKey = key.endsWith(".json") ? key : `${key}.json`;
+    return await fetchJson(`https://openlibrary.org${cleanKey}`);
+  } catch (error) {
+    console.error("Errore Open Library Work API:", error);
+    return null;
+  }
+}
+
+async function fetchOpenLibraryAuthorNames(authors = []) {
+  try {
+    const authorKeys = authors
+      .map(author => author.key)
+      .filter(Boolean)
+      .slice(0, 4);
+
+    const authorData = await Promise.all(
+      authorKeys.map(key => fetchJson(`https://openlibrary.org${key}.json`))
+    );
+
+    return authorData
+      .filter(Boolean)
+      .map(author => author.name)
+      .filter(Boolean)
+      .join(", ");
+  } catch (error) {
+    console.error("Errore Open Library Author API:", error);
+    return "";
   }
 }
 
